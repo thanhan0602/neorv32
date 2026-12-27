@@ -62,7 +62,8 @@ entity neorv32_cpu_control is
     RISCV_ISA_Smpmp     : boolean; -- physical memory protection
     RISCV_ISA_Xcfu      : boolean; -- custom (instr.) functions unit
     -- Tuning Options --
-    CPU_CONSTT_BR_EN    : boolean  -- constant-time branches
+    CPU_CONSTT_BR_EN    : boolean; -- constant-time branches
+    CPU_BTFNT_EN        : boolean := false -- static prediction for direct conditional branches
   );
   port (
     -- global control --
@@ -70,6 +71,18 @@ entity neorv32_cpu_control is
     rstn_i        : in  std_ulogic;                     -- global reset, low-active, async
     ctrl_o        : out ctrl_bus_t;                     -- main control bus
     -- misc --
+    early_alu_i   : in  std_ulogic;                     -- dispatched ALU instruction has a buffered result
+    tomasulo_en_i : in  std_ulogic := '0';
+    ooo_drained_i : in  std_ulogic := '1';
+    serial_only_o : out std_ulogic;
+    ooo_commit_i  : in  std_ulogic := '0';
+    ooo_early_alu_i : in std_ulogic := '0';
+    ooo_trap_i    : in  std_ulogic := '0';
+    ooo_pc_i      : in  std_ulogic_vector(31 downto 0) := (others => '0');
+    ooo_tval_i    : in  std_ulogic_vector(31 downto 0) := (others => '0');
+    serial_pc_i   : in  std_ulogic_vector(31 downto 0) := (others => '0');
+    serial_ready_o : out std_ulogic;
+    redirect_pc_o : out std_ulogic_vector(31 downto 0);
     frontend_i    : in  if_bus_t;                       -- front-end status and data
     hwtrig_i      : in  std_ulogic;                     -- hardware trigger
     fenced_i      : in  std_ulogic;                     -- fence operation completed
@@ -106,6 +119,8 @@ architecture neorv32_cpu_control_rtl of neorv32_cpu_control is
     ci    : std_ulogic;                     -- current instruction is decompressed instruction
     pc    : std_ulogic_vector(31 downto 0); -- current PC (current instruction)
     pc2   : std_ulogic_vector(31 downto 0); -- next PC (next linear instruction)
+    pred_taken  : std_ulogic;
+    pred_target : std_ulogic_vector(31 downto 0);
   end record;
   signal exec, exec_nxt : exec_t; -- FSM
   signal ctrl, ctrl_nxt : ctrl_bus_t; -- CPU control bus
@@ -126,6 +141,8 @@ architecture neorv32_cpu_control_rtl of neorv32_cpu_control is
   signal ebreak    : std_ulogic; -- ebreak instruction
   signal epc       : std_ulogic_vector(31 downto 0); -- trap program counter
   signal ecause    : std_ulogic_vector(6 downto 0);  -- trap ID for cause CSRs
+  signal ooo_fault_pending : std_ulogic;
+  signal ooo_fault_addr : std_ulogic_vector(31 downto 0);
 
   -- control and status registers (CSR) --
   type csr_t is record
@@ -164,6 +181,7 @@ architecture neorv32_cpu_control_rtl of neorv32_cpu_control is
 
   -- misc/helpers --
   signal branch_taken : std_ulogic; -- branch condition true or unconditional jump
+  signal fetch_redirect : std_ulogic; -- redirect frontend after resolving a branch or trap
   signal monitor_cnt  : std_ulogic_vector(alu_cp_tmo_c downto 0); -- execution monitor cycle counter
   signal csr_valid    : std_ulogic_vector(2 downto 0); -- CSR access: [2] implemented, [1] r/w access, [0] privilege
   signal illegal_cmd  : std_ulogic; -- illegal instruction check
@@ -209,6 +227,8 @@ begin
       exec.ci    <= '0';
       exec.pc    <= BOOT_ADDR(31 downto 2) & "00"; -- 32-bit-aligned boot address
       exec.pc2   <= BOOT_ADDR(31 downto 2) & "00";
+      exec.pred_taken  <= '0';
+      exec.pred_target <= (others => '0');
       fenced     <= '1';
     elsif rising_edge(clk_i) then
       ctrl   <= ctrl_nxt;
@@ -219,11 +239,11 @@ begin
 
   -- Execution Micro Sequencer Comb ---------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
-  exec_comb: process(exec, fenced, env_pend, exc_fire, ecause, exc_buf, irq_buf, debug_ctrl, hwtrig_i,
-                     frontend_i, csr, ctrl, alu_cp_done_i, lsu_wait_i, alu_add_i, branch_taken)
+  exec_comb: process(all)
     variable opcode_v : std_ulogic_vector(6 downto 0);
     variable funct7_v : std_ulogic_vector(6 downto 0);
     variable funct3_v : std_ulogic_vector(2 downto 0);
+    variable branch_offset_v : std_ulogic_vector(31 downto 0);
   begin
     -- shortcuts --
     opcode_v := exec.ir(instr_opcode_msb_c downto instr_opcode_lsb_c+2) & "11"; -- simplified rv32 opcode
@@ -236,6 +256,7 @@ begin
     env_exit          <= '0';
     instr_be          <= '0';
     instr_ma          <= '0';
+    fetch_redirect    <= '0';
     ecall             <= '0';
     ebreak            <= '0';
     ctrl_nxt          <= ctrl_bus_terminate_c; -- all zero/off by default (ALU operation = ZERO, ALU.adder_out = ADD)
@@ -275,6 +296,7 @@ begin
       -- ------------------------------------------------------------
         ctrl_nxt.rf_zero  <= '1'; -- [house keeping] force writing zero to x0 in case it is an array register
         ctrl_nxt.if_reset <= '1';
+        fetch_redirect    <= '1';
         exec_nxt.state    <= S_DISPATCH;
 
       when S_DISPATCH => -- wait for ISSUE ENGINE to emit a valid instruction word
@@ -288,14 +310,42 @@ begin
           ctrl_nxt.alu_imm <= x"00000004";
         end if;
         -- dispatch instruction --
-        if (env_pend = '1') or (exc_fire = '1') then -- pending trap or pending exception (fast)
+        if ooo_trap_i = '1' then -- fault at the ROB head; latch its PC before entering the trap
+          exec_nxt.pc    <= ooo_pc_i;
+          exec_nxt.pc2   <= std_ulogic_vector(unsigned(ooo_pc_i) + 4);
           exec_nxt.state <= S_TRAP_ENTER;
+        elsif (exc_fire = '1') then -- preserve the FSM PC for synchronous exceptions and single-step
+          exec_nxt.state <= S_TRAP_ENTER;
+        elsif (env_pend = '1') or ((tomasulo_en_i = '1') and (or_reduce_f(irq_fire) = '1')) then
+          -- Stop accepting instructions, but let the ROB retire all accepted work.
+          -- After draining, serial_pc_i is the first instruction not yet accepted.
+          if (tomasulo_en_i = '0') or (ooo_drained_i = '1') then
+            if tomasulo_en_i = '1' then
+              exec_nxt.pc2 <= serial_pc_i;
+            end if;
+            exec_nxt.state <= S_TRAP_ENTER;
+          end if;
         elsif (frontend_i.valid = '1') and (hwtrig_i = '0') then -- new instruction word available and no pending HW trigger
           instr_be       <= frontend_i.fault; -- access fault during instruction fetch
           exec_nxt.ci    <= frontend_i.compr; -- this is a decompressed instruction
           exec_nxt.ir    <= frontend_i.i32; -- actual instruction word
           exec_nxt.irc   <= frontend_i.i16; -- original instruction word
           exec_nxt.pc    <= exec.pc2(31 downto 1) & '0';
+          if tomasulo_en_i = '1' then
+            exec_nxt.pc <= serial_pc_i;
+          end if;
+          exec_nxt.pred_taken <= '0';
+          if CPU_BTFNT_EN and not CPU_CONSTT_BR_EN then
+            branch_offset_v := replicate_f(frontend_i.i32(31), 20) & frontend_i.i32(7) &
+                               frontend_i.i32(30 downto 25) & frontend_i.i32(11 downto 8) & '0';
+            if (frontend_i.i32(6 downto 0) = opcode_branch_c) and (branch_offset_v(31) = '1') and
+               (RISCV_ISA_C or (branch_offset_v(1) = '0')) and (frontend_i.fault = '0') and
+               (debug_ctrl.run = '0') and (csr.dcsr_step = '0') and
+               ((frontend_i.i32(14 downto 13) /= "01") or RISCV_ISA_Zibi) then
+              exec_nxt.pred_taken  <= '1';
+              exec_nxt.pred_target <= std_ulogic_vector(unsigned(exec.pc2) + unsigned(branch_offset_v));
+            end if;
+          end if;
           exec_nxt.state <= S_EXECUTE; -- start executing new instruction
         end if;
         -- buffer CSR address for SYSTEM instructions to reduce switching activity on csr_addr net --
@@ -353,7 +403,11 @@ begin
             end if;
 
             -- base rv32 ALU[I] instruction (excluding shifts) --
-            if ((opcode_v(5) = '0') and (funct3_v /= funct3_sll_c) and (funct3_v /= funct3_sr_c)) or -- base ALUI instruction (excluding SLLI, SRLI, SRAI)
+            if (early_alu_i = '1') then -- the window supplies the completed RV32I result
+              ctrl_nxt.alu_op   <= alu_op_zero_c;
+              ctrl_nxt.rf_wb_en <= '1';
+              exec_nxt.state    <= S_DISPATCH;
+            elsif ((opcode_v(5) = '0') and (funct3_v /= funct3_sll_c) and (funct3_v /= funct3_sr_c)) or -- base ALUI instruction (excluding SLLI, SRLI, SRAI)
                ((opcode_v(5) = '1') and (((funct3_v = funct3_sadd_c) and (funct7_v = "0000000")) or ((funct3_v = funct3_sadd_c) and (funct7_v = "0100000")) or
                                          ((funct3_v = funct3_slt_c)  and (funct7_v = "0000000")) or ((funct3_v = funct3_sltu_c) and (funct7_v = "0000000")) or
                                          ((funct3_v = funct3_xor_c)  and (funct7_v = "0000000")) or ((funct3_v = funct3_or_c)   and (funct7_v = "0000000")) or
@@ -393,6 +447,7 @@ begin
 
           -- branch / jump-and-link (with register) --
           when opcode_branch_c | opcode_jal_c | opcode_jalr_c =>
+            ctrl_nxt.if_predict <= exec.pred_taken;
             exec_nxt.state <= S_BRANCH;
 
           -- memory fence operations --
@@ -448,7 +503,11 @@ begin
       when S_BRANCH => -- update next-PC on taken branches and jumps
       -- ------------------------------------------------------------
         if CPU_CONSTT_BR_EN or (branch_taken = '1') then
-          ctrl_nxt.if_reset <= '1'; -- reset instruction fetch to restart at next-PC (pc2)
+          ctrl_nxt.if_reset <= '1'; -- report architectural control-flow transfers to the trace and HPM logic
+        end if;
+        -- For a predicted direct branch, both targets use the same PC and B-immediate.
+        if CPU_CONSTT_BR_EN or (branch_taken /= exec.pred_taken) then
+          fetch_redirect <= '1';
         end if;
         if (branch_taken = '1') then -- taken/unconditional branch
           instr_ma     <= alu_add_i(1) and bool_to_ulogic_f(not RISCV_ISA_C); -- branch destination misaligned?
@@ -508,11 +567,18 @@ begin
   -- CPU Control Bus Output -----------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
   -- instruction fetch --
-  ctrl_o.if_reset     <= ctrl_nxt.if_reset; -- this is an ASYNC control signal!
+  ctrl_o.if_reset     <= fetch_redirect; -- combinational redirect to the frontend
   ctrl_o.if_ready     <= '1' when (exec.state = S_DISPATCH) else '0';
+  serial_ready_o     <= '1' when exec.state = S_DISPATCH and env_pend = '0' and
+    exc_fire = '0' and hwtrig_i = '0' and ooo_trap_i = '0' and
+    ((tomasulo_en_i = '0') or (or_reduce_f(irq_fire) = '0')) else '0';
+  serial_only_o      <= debug_ctrl.run or csr.dcsr_step;
+  redirect_pc_o      <= exec_nxt.pc2;
+  ctrl_o.if_predict   <= ctrl_nxt.if_predict;
   -- program counter --
   ctrl_o.pc_cur       <= exec.pc(31 downto 1) & '0';
   ctrl_o.pc_nxt       <= exec.pc2(31 downto 1) & '0';
+  ctrl_o.pc_pred      <= exec.pred_target;
   ctrl_o.pc_ret       <= ctrl.pc_ret(31 downto 1) & '0';
   -- register file --
   ctrl_o.rf_wb_en     <= ctrl.rf_wb_en and (not or_reduce_f(exc_buf(exc_laccess_c downto exc_iaccess_c))); -- write if no sync exception
@@ -564,7 +630,7 @@ begin
   -- Counter Events -------------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
   cnt_event(cnt_event_cy_c)       <= '0' when (exec.state = S_SLEEP)                                     else '1'; -- active cycle
-  cnt_event(cnt_event_ir_c)       <= '1' when (retired = '1')                                            else '0'; -- retired instr.
+  cnt_event(cnt_event_ir_c)       <= retired or ooo_commit_i; -- retired instr., not speculative writeback
   cnt_event(cnt_event_ci_c)       <= '1' when (retired = '1') and (exec.ci = '1')                        else '0'; -- retired compressed instr.
   cnt_event(cnt_event_wait_dis_c) <= '1' when (exec.state = S_DISPATCH) and (frontend_i.valid = '0')     else '0'; -- instruction dispatch wait
   cnt_event(cnt_event_wait_alu_c) <= '1' when (exec.state = S_ALU_WAIT)                                  else '0'; -- multi-cycle ALU wait
@@ -574,6 +640,7 @@ begin
   cnt_event(cnt_event_store_c)    <= '1' when (ctrl.lsu_req = '1') and (ctrl.lsu_wr = '1')               else '0'; -- memory store
   cnt_event(cnt_event_icmiss_c)   <= '1' when (cache_miss(0) = '1')                                      else '0'; -- i-cache miss
   cnt_event(cnt_event_dcmiss_c)   <= '1' when (cache_miss(1) = '1')                                      else '0'; -- d-cache miss
+  cnt_event(cnt_event_ooo_early_c) <= ooo_early_alu_i;
 
   -- cache miss event synchronizer --
   cache_misses: process(rstn_i, clk_i)
@@ -852,7 +919,15 @@ begin
       irq_pnd <= (others => '0');
       irq_buf <= (others => '0');
       exc_buf <= (others => '0');
+      ooo_fault_pending <= '0';
+      ooo_fault_addr <= (others => '0');
     elsif rising_edge(clk_i) then
+      if ooo_trap_i = '1' then
+        ooo_fault_pending <= '1';
+        ooo_fault_addr <= ooo_tval_i;
+      elsif env_enter = '1' then
+        ooo_fault_pending <= '0';
+      end if;
       -- interrupt pending: synchronize requests --
       irq_pnd <= debug_ctrl.trig_halt & irq_fast_i & irq_machine_i;
       -- interrupt buffer: local feedback to ensure requests stay active until trap environment has started --
@@ -908,7 +983,9 @@ begin
     (debug_ctrl.run = '0') and (csr.dcsr_step = '0') else '0'; -- no system IRQs when in debug-mode / during single-stepping
 
   -- debug halt request interrupt? --
-  irq_fire(1) <= irq_buf(irq_db_halt_c) when RISCV_ISA_Sdext else '0';
+  -- The synchronized halt request can still be buffered after debug entry.
+  -- Do not re-arm a trap while either backend is executing the park loop.
+  irq_fire(1) <= irq_buf(irq_db_halt_c) and (not debug_ctrl.run) when RISCV_ISA_Sdext else '0';
 
   -- Trap Priority Encoder ------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
@@ -924,7 +1001,7 @@ begin
     trap_saf_c     when (exc_buf(exc_saccess_c) = '1') else -- store access fault
     trap_laf_c     when (exc_buf(exc_laccess_c) = '1') else -- load access fault
     -- standard RISC-V debug-mode traps --
-    trap_db_halt_c when (irq_buf(irq_db_halt_c) = '1') and RISCV_ISA_Sdext  else -- external halt request
+    trap_db_halt_c when (irq_fire(1) = '1') else -- external halt request
     trap_db_trig_c when (exc_buf(exc_db_trig_c) = '1') and RISCV_ISA_Sdtrig else -- hardware trigger
     trap_db_brkp_c when (exc_buf(exc_db_brkp_c) = '1') and RISCV_ISA_Sdext  else -- breakpoint
     trap_db_step_c when (exc_buf(exc_db_step_c) = '1') and RISCV_ISA_Sdext  else -- single stepping
@@ -1140,7 +1217,11 @@ begin
             csr.mepc         <= epc(31 downto 1) & '0';
             if (ecause(6) = '0') then -- sync. exception
               if (ecause(2) = '1') then -- load/store misaligned/access fault
-                csr.mtval <= lsu_mar_i;
+                if ooo_fault_pending = '1' then
+                  csr.mtval <= ooo_fault_addr;
+                else
+                  csr.mtval <= lsu_mar_i;
+                end if;
               elsif (ecause(1 downto 0) = "10") then -- illegal instruction
                 if RISCV_ISA_C and (exec.ci = '1') then
                   csr.mtval <= x"0000" & exec.irc;

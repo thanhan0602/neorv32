@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dự đoán nhánh BTFNT · NEORV32</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b1220;
+    --panel: #121d2e;
+    --line: #2a3a51;
+    --text: #edf4ff;
+    --muted: #aebed3;
+    --pred: #75d9ff;
+    --actual: #83e8ae;
+    --wrong: #febb80;
+    font-family: Inter, system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { width: min(100% - 32px, 940px); margin: 36px auto; }
+  header { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: 12px; }
+  h1 { margin: 0 0 8px; font-size: clamp(1.7rem, 5vw, 2.8rem); letter-spacing: -.035em; }
+  p { margin: 0; line-height: 1.55; }
+  header p, footer { color: var(--muted); }
+  a { color: var(--pred); }
+  code, .address, .formula { font-family: "IBM Plex Mono", ui-monospace, monospace; }
+  .panel { margin-top: 24px; padding: clamp(12px, 3vw, 24px); background: var(--panel); border: 1px solid var(--line); border-radius: 16px; }
+  .settings { display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: end; }
+  label { display: grid; gap: 7px; color: var(--muted); font-size: .9rem; }
+  button, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  :is(button, select, a):focus-visible { outline: 2px solid var(--pred); outline-offset: 3px; }
+  .formula { margin: 18px 0; color: var(--text); font-size: .92rem; overflow-wrap: anywhere; }
+  .stages { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 0 0 20px; }
+  .stages button { font-size: .88rem; padding: 8px 4px; }
+  .stages button[aria-current="step"] { background: #1b3e55; border-color: var(--pred); color: var(--pred); }
+  .map { position: relative; border: 1px solid var(--line); border-radius: 12px; padding: 12px 0; background: #0d1727; }
+  .addresses { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .cell { min-height: 76px; text-align: center; padding: 5px 2px; border-left: 1px solid var(--line); }
+  .cell:first-child { border-left: 0; }
+  .address { display: block; font-size: clamp(.8rem, 2.5vw, 1.15rem); font-weight: bold; }
+  .cell span:last-child { display: block; font-size: .79rem; margin-top: 4px; color: var(--muted); }
+  .cell.current { background: #17253b; }
+  .cell.target .address { color: var(--pred); }
+  .lane { position: relative; height: 35px; margin: 0 12.5%; }
+  .lane::before { content: ""; position: absolute; top: 50%; width: 100%; border-top: 1px dashed var(--line); }
+  .segment { position: absolute; top: calc(50% - 1px); height: 3px; left: var(--start); width: var(--width); border-radius: 4px; background: currentColor; transform: scaleX(0); transform-origin: var(--origin); transition: transform .55s ease; }
+  .lane.active .segment { transform: scaleX(1); }
+  .dot { position: absolute; left: var(--x, 33.333%); top: 50%; width: 12px; height: 12px; border-radius: 50%; background: currentColor; transform: translate(-50%, -50%); opacity: 0; transition: left .55s ease, opacity .2s ease; }
+  .lane.active .dot { opacity: 1; }
+  .lane.pred { color: var(--pred); }
+  .lane.actual { color: var(--actual); }
+  .lane.wrong { color: var(--wrong); }
+  .readouts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 4px 12px 0; }
+  .readouts p { font-size: .86rem; }
+  .pred-text { color: var(--pred); }
+  .actual-text { color: var(--actual); }
+  .narration { margin-top: 18px; min-height: 110px; }
+  .narration h2 { margin: 0 0 5px; font-size: 1.14rem; }
+  .narration p { color: var(--muted); }
+  .narration .wrong-text { color: var(--wrong); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .controls #play { background: var(--pred); color: #051523; border-color: var(--pred); font-weight: 650; }
+  footer { margin-top: 16px; font-size: .88rem; }
+  @media (max-width: 500px) {
+    main { width: calc(100% - 20px); margin: 20px auto; }
+    .stages button { font-size: .78rem; }
+    .readouts { grid-template-columns: 1fr; gap: 2px; }
+  }
+  @media (prefers-reduced-motion: reduce) { .segment, .dot { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Dự đoán nhánh BTFNT</h1>
+      <p>NEORV32 · Nhánh lùi đoán nhảy, nhánh tiến đoán đi tiếp.</p>
+    </div>
+    <a href="btfnt.md">Sơ đồ Markdown</a>
+  </header>
+
+  <section class="panel" aria-label="Mô phỏng nhánh BTFNT">
+    <div class="settings">
+      <label>Offset từ địa chỉ lệnh nhánh
+        <select id="offset">
+          <option value="-8">−8 byte · nhánh lùi</option>
+          <option value="8">+8 byte · nhánh tiến</option>
+        </select>
+      </label>
+      <label>Giá trị thanh ghi t0
+        <select id="register">
+          <option value="1">1 · bne nhảy</option>
+          <option value="0">0 · bne đi tiếp</option>
+        </select>
+      </label>
+    </div>
+    <p class="formula"><strong>bne t0, zero, đích</strong> <span id="formula"></span></p>
+
+    <nav class="stages" aria-label="Các bước hoạt ảnh">
+      <button type="button" data-step="0">Dispatch</button>
+      <button type="button" data-step="1">Execute</button>
+      <button type="button" data-step="2">Branch</button>
+      <button type="button" data-step="3">Tiếp tục</button>
+    </nav>
+
+    <div class="map">
+      <div class="addresses" aria-label="Địa chỉ lệnh">
+        <div class="cell" data-address="248"><span class="address">0x0F8</span><span>Nhánh lùi</span></div>
+        <div class="cell current" data-address="256"><span class="address">0x100</span><span>Lệnh bne</span></div>
+        <div class="cell" data-address="260"><span class="address">0x104</span><span>Lệnh kế tiếp</span></div>
+        <div class="cell" data-address="264"><span class="address">0x108</span><span>Nhánh tiến</span></div>
+      </div>
+      <div class="lane pred" id="pred-lane" aria-hidden="true"><span class="segment"></span><span class="dot"></span></div>
+      <div class="lane actual" id="actual-lane" aria-hidden="true"><span class="segment"></span><span class="dot"></span></div>
+      <div class="readouts">
+        <p class="pred-text">PC dự đoán <code id="pred-pc">—</code></p>
+        <p class="actual-text">PC thực tế <code id="actual-pc">—</code></p>
+      </div>
+    </div>
+
+    <div class="narration" aria-live="polite" aria-atomic="true">
+      <h2 id="step-title"></h2>
+      <p id="step-text"></p>
+    </div>
+    <div class="controls">
+      <button type="button" id="previous">← Bước trước</button>
+      <button type="button" id="play">▶ Phát</button>
+      <button type="button" id="next">Bước sau →</button>
+      <button type="button" id="reset">Về đầu</button>
+    </div>
+  </section>
+  <footer>Mỗi bước biểu diễn một sự kiện RTL. Khi đổi hướng, frontend đợi phản hồi đang treo rồi bỏ dữ liệu từ luồng cũ. Bus lệnh quyết định thời gian nhận dữ liệu.</footer>
+</main>
+<script>
+  const branchPc = 0x100;
+  const fallThroughPc = 0x104;
+  const addresses = [0x0f8, branchPc, fallThroughPc, 0x108];
+  const finalStep = 3;
+  const offsetInput = document.querySelector('#offset');
+  const registerInput = document.querySelector('#register');
+  const formula = document.querySelector('#formula');
+  const predictedLane = document.querySelector('#pred-lane');
+  const actualLane = document.querySelector('#actual-lane');
+  const predictedReadout = document.querySelector('#pred-pc');
+  const actualReadout = document.querySelector('#actual-pc');
+  const title = document.querySelector('#step-title');
+  const description = document.querySelector('#step-text');
+  const previous = document.querySelector('#previous');
+  const next = document.querySelector('#next');
+  const play = document.querySelector('#play');
+  const stages = document.querySelectorAll('[data-step]');
+  const cells = document.querySelectorAll('[data-address]');
+  let step = 0;
+  let timer = null;
+
+  function hex(pc) {
+    return '0x' + pc.toString(16).toUpperCase().padStart(3, '0');
+  }
+
+  function drawPath(lane, fromPc, toPc, active) {
+    const start = addresses.indexOf(fromPc) / (addresses.length - 1) * 100;
+    const end = addresses.indexOf(toPc) / (addresses.length - 1) * 100;
+    lane.style.setProperty('--start', Math.min(start, end) + '%');
+    lane.style.setProperty('--width', Math.abs(end - start) + '%');
+    lane.style.setProperty('--origin', end < start ? 'right' : 'left');
+    lane.style.setProperty('--x', (active ? end : start) + '%');
+    lane.classList.toggle('active', active);
+  }
+
+  function render() {
+    const offset = Number(offsetInput.value);
+    const register = Number(registerInput.value);
+    const targetPc = branchPc + offset;
+    const predictedTaken = offset < 0;
+    const actualTaken = register !== 0;
+    const predictedPc = predictedTaken ? targetPc : fallThroughPc;
+    const actualPc = actualTaken ? targetPc : fallThroughPc;
+    const correct = predictedTaken === actualTaken;
+    const sign = predictedTaken ? '1' : '0';
+    const offsetText = predictedTaken ? '− 8' : '+ 8';
+    formula.textContent = '· Đích ' + hex(branchPc) + ' ' + offsetText + ' = ' + hex(targetPc);
+    cells.forEach(cell => cell.classList.toggle('target', Number(cell.dataset.address) === targetPc));
+    predictedReadout.textContent = hex(predictedPc);
+    actualReadout.textContent = step >= 2 ? hex(actualPc) : '—';
+    drawPath(predictedLane, branchPc, predictedPc, step >= 1);
+    predictedLane.classList.toggle('wrong', step >= 2 && !correct);
+    drawPath(actualLane, predictedPc, actualPc, step === finalStep);
+
+    const titles = ['S_DISPATCH · Đọc bit dấu', 'S_EXECUTE · Chọn địa chỉ fetch', 'S_BRANCH · So sánh thanh ghi', correct ? 'Dự đoán đúng' : 'Dự đoán sai · Đổi hướng fetch'];
+    const explanations = [
+      'Bit dấu bằng ' + sign + '. BTFNT ' + (predictedTaken ? 'dự đoán nhảy về ' : 'dự đoán đi tiếp tại ') + hex(predictedPc) + '.',
+      predictedTaken ? 'Tín hiệu if_predict yêu cầu frontend fetch sớm ở ' + hex(predictedPc) + '.' : 'Frontend tiếp tục fetch tuần tự ở ' + hex(fallThroughPc) + ' (PC + 4).',
+      'ALU thấy t0 = ' + register + '. Lệnh bne ' + (actualTaken ? 'nhảy đến ' : 'đi tiếp tại ') + hex(actualPc) + '.',
+      correct ? 'Frontend giữ luồng fetch đã chọn tại ' + hex(actualPc) + '.' : 'Tín hiệu fetch_redirect bỏ luồng đi đến ' + hex(predictedPc) + ' và chuyển fetch sang ' + hex(actualPc) + '.'
+    ];
+    title.textContent = titles[step];
+    title.classList.toggle('wrong-text', step === finalStep && !correct);
+    description.textContent = explanations[step];
+    stages.forEach(button => {
+      if (Number(button.dataset.step) === step) button.setAttribute('aria-current', 'step');
+      else button.removeAttribute('aria-current');
+    });
+    previous.disabled = step === 0;
+    next.disabled = step === finalStep;
+    play.textContent = timer !== null ? 'Ⅱ Tạm dừng' : step === finalStep ? '↻ Phát lại' : '▶ Phát';
+  }
+
+  function seek(nextStep) {
+    clearInterval(timer);
+    timer = null;
+    step = nextStep;
+    render();
+  }
+
+  previous.addEventListener('click', () => seek(step - 1));
+  next.addEventListener('click', () => seek(step + 1));
+  document.querySelector('#reset').addEventListener('click', () => seek(0));
+  stages.forEach(button => button.addEventListener('click', () => seek(Number(button.dataset.step))));
+  [offsetInput, registerInput].forEach(input => input.addEventListener('change', () => seek(0)));
+  play.addEventListener('click', () => {
+    if (timer !== null) {
+      seek(step);
+      return;
+    }
+    if (step === finalStep) step = 0;
+    timer = setInterval(() => {
+      if (step + 1 === finalStep) seek(finalStep);
+      else {
+        step += 1;
+        render();
+      }
+    }, 1500);
+    render();
+  });
+  render();
+</script>
+</body>
+</html>

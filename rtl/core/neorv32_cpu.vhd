@@ -17,6 +17,7 @@ use ieee.std_logic_1164.all;
 
 library neorv32;
 use neorv32.neorv32_package.all;
+use neorv32.neorv32_ooo_types_pkg.all;
 
 entity neorv32_cpu is
   generic (
@@ -76,7 +77,11 @@ entity neorv32_cpu is
     HPM_NUM_CNTS        : natural range 0 to 29          := 0;           -- number of implemented HPM counters
     HPM_CNT_WIDTH       : natural range 0 to 64          := 0;           -- total size of HPM counters
     -- Trigger Module (TM) --
-    NUM_HW_TRIGGERS     : natural range 0 to 16          := 0            -- number of hardware triggers
+    NUM_HW_TRIGGERS     : natural range 0 to 16          := 0; -- number of hardware triggers
+    CPU_SHIFT4_EN : boolean := false; -- four-bit steps in the serial shifter
+    CPU_BTFNT_EN  : boolean := false; -- static prediction for direct conditional branches
+    CPU_OOO_EN      : boolean := false; -- experimental LW/ALU issue window
+    CPU_TOMASULO_EN : boolean := false  -- experimental Tomasulo backend
   );
   port (
     -- global control --
@@ -126,7 +131,20 @@ architecture neorv32_cpu_rtl of neorv32_cpu is
   -- busses --
   signal ctrl     : ctrl_bus_t; -- main control bus
   signal frontend : if_bus_t;   -- front-end to back-end interface
+  signal fetch_ctrl : ctrl_bus_t;
+  signal fetched : if_bus_t;
+  signal fetch_ready, early_alu : std_ulogic;
+  signal early_result : std_ulogic_vector(31 downto 0);
+  signal rf_read1, rf_read2 : std_ulogic_vector(4 downto 0);
   signal dbus_req : bus_req_t;  -- intermediate data memory request
+  signal lsu_ctrl : ctrl_bus_t;
+  signal lsu_addr, serial_pc, redirect_pc : ooo_word_t;
+  signal serial_lsu_err : std_ulogic_vector(3 downto 0);
+  signal serial_ready, ooo_lsu_owned, ooo_commit, ooo_trap : std_ulogic;
+  signal serial_only, ooo_drained : std_ulogic;
+  signal ooo_early_alu : std_ulogic;
+  signal ooo_head : rob_alloc_t;
+  signal ooo_result : rob_completion_t;
 
   -- wiring --
   signal if_pmp_addr : std_ulogic_vector(31 downto 0); -- instruction fetch access address
@@ -148,6 +166,7 @@ architecture neorv32_cpu_rtl of neorv32_cpu is
   signal lsu_wait    : std_ulogic;                     -- wait for current data bus access
   signal csr_rdata   : std_ulogic_vector(31 downto 0); -- CSR read data
   signal irq_machine : std_ulogic_vector(2 downto 0);  -- RISC-V standard machine-level interrupts
+  signal irq_fast    : std_ulogic_vector(15 downto 0); -- fast interrupts after backend selection
   signal xs          : std_ulogic_vector(1 downto 0);  -- custom extensions context status
   signal trace       : trace_port_t;                   -- execution trace port
 
@@ -158,6 +177,13 @@ begin
 
   -- Configuration Info and Checks ----------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
+  assert not (CPU_TOMASULO_EN and CPU_OOO_EN)
+    report "[NEORV32] CPU_TOMASULO_EN and CPU_OOO_EN are mutually exclusive" severity failure;
+  assert not (CPU_TOMASULO_EN and (RISCV_ISA_C or RISCV_ISA_E or RISCV_ISA_M or
+    RISCV_ISA_Zmmul or CPU_BTFNT_EN or RISCV_ISA_Sdtrig or
+    RISCV_ISA_U or RISCV_ISA_Smpmp or RISCV_ISA_Zaamo or RISCV_ISA_Zalrsc or RISCV_ISA_Xcfu))
+    report "[NEORV32] Unsupported CPU configuration for the Tomasulo MVP" severity failure;
+
   hello_neorv32:
   if (HART_ID = 0) generate -- print only for core 0
 
@@ -212,6 +238,8 @@ begin
 
     -- CPU tuning options --
     assert false report "[NEORV32] CPU tuning options: " &
+      sel_string_f(CPU_OOO_EN and not RISCV_ISA_E, "ooo_lw_alu ", "") &
+      sel_string_f(CPU_BTFNT_EN and not CPU_CONSTT_BR_EN, "btfnt ", "") &
       sel_string_f(CPU_CONSTT_BR_EN,             "constt_br ",          "") &
       sel_string_f(CPU_FAST_MUL_EN,              "fast_mul ",           "") &
       "fast_mul_regs=" & natural'image(CPU_FAST_MUL_REGS) & " " &
@@ -244,7 +272,7 @@ begin
     -- global control --
     clk_i      => clk_i,       -- global clock, rising edge
     rstn_i     => rstn_i,      -- global reset, low-active, async
-    ctrl_i     => ctrl,        -- main control bus
+    ctrl_i     => fetch_ctrl,        -- main control bus
     -- instruction fetch interface --
     ibus_req_o => ibus_req_o,  -- request
     ibus_rsp_i => ibus_rsp_i,  -- response
@@ -253,9 +281,73 @@ begin
     pmp_priv_o => if_pmp_priv, -- access privilege level
     pmp_err_i  => if_pmp_err,  -- PMP access fault
     -- back-end interface --
-    frontend_o => frontend     -- fetch data and status
+    frontend_o => fetched      -- fetch data and status
   );
 
+
+  -- Keep architectural dispatch (also used by trace) distinct from FIFO consumption.
+  fetch_control: process(ctrl, fetch_ready)
+    variable c : ctrl_bus_t;
+  begin
+    c := ctrl;
+    c.if_ready := fetch_ready;
+    fetch_ctrl <= c;
+  end process;
+
+  ooo_enabled: if CPU_OOO_EN and not RISCV_ISA_E and not CPU_TOMASULO_EN generate
+    window_inst: entity neorv32.neorv32_cpu_ooo
+      port map (clk_i => clk_i, rstn_i => rstn_i, ctrl_i => ctrl, lsu_wait_i => lsu_wait,
+                fetch_i => fetched, fetch_ready_o => fetch_ready, dispatch_o => frontend,
+                rs1_addr_o => rf_read1, rs2_addr_o => rf_read2, rs1_i => rs1, rs2_i => rs2,
+                early_alu_o => early_alu, result_o => early_result);
+  end generate;
+
+  ooo_disabled: if not CPU_TOMASULO_EN and ((not CPU_OOO_EN) or RISCV_ISA_E) generate
+    frontend <= fetched;
+    fetch_ready <= ctrl.if_ready;
+    rf_read1 <= ctrl.rf_rs1;
+    rf_read2 <= ctrl.rf_rs2;
+    early_alu <= '0';
+    early_result <= (others => '0');
+  end generate;
+
+  tomasulo_enabled: if CPU_TOMASULO_EN generate
+    backend_inst: entity neorv32.neorv32_ooo_backend
+      generic map (BOOT_ADDR => BOOT_ADDR)
+      port map (clk_i => clk_i, rstn_i => rstn_i,
+        fetch_i => fetched, fetch_ready_o => fetch_ready,
+        serial_i => ctrl, serial_ready_i => serial_ready, redirect_pc_i => redirect_pc,
+        serial_only_i => serial_only, drained_o => ooo_drained,
+        serial_fetch_o => frontend, serial_pc_o => serial_pc, serial_wdata_i => rf_wdata,
+        rs1_o => rs1, rs2_o => rs2, lsu_ctrl_o => lsu_ctrl, lsu_addr_o => lsu_addr,
+        serial_addr_i => alu_add, lsu_wait_i => lsu_wait, lsu_err_i => lsu_err,
+        lsu_data_i => lsu_rdata, lsu_owned_o => ooo_lsu_owned,
+        early_alu_o => ooo_early_alu,
+        commit_o => ooo_commit, trap_o => ooo_trap, head_o => ooo_head, result_o => ooo_result);
+    rs3 <= (others => '0');
+    rf_read1 <= (others => '0');
+    rf_read2 <= (others => '0');
+    early_alu <= '0';
+    early_result <= (others => '0');
+    -- Report speculative LSU failures only after the ROB exposes the faulting head.
+    serial_lsu_err <= "0001" when ooo_trap = '1' and ooo_result.cause = "00100" else
+                      "0010" when ooo_trap = '1' else
+                      "0000" when ooo_lsu_owned = '1' else lsu_err;
+  end generate;
+
+  tomasulo_disabled: if not CPU_TOMASULO_EN generate
+    ooo_drained <= '1';
+    ooo_early_alu <= '0';
+    serial_pc <= (others => '0');
+    ooo_lsu_owned <= '0';
+    ooo_commit <= '0';
+    ooo_trap <= '0';
+    ooo_head <= rob_alloc_zero_c;
+    ooo_result <= rob_completion_zero_c;
+    lsu_ctrl <= ctrl;
+    lsu_addr <= alu_add;
+    serial_lsu_err <= lsu_err;
+  end generate;
 
   -- Control Unit / Back-End (Instruction Execution) ----------------------------------------
   -- -------------------------------------------------------------------------------------------
@@ -306,7 +398,8 @@ begin
     RISCV_ISA_Smpmp     => RISCV_ISA_Smpmp,     -- physical memory protection
     RISCV_ISA_Xcfu      => RISCV_ISA_Xcfu,      -- custom (instr.) functions unit
     -- Tuning Options --
-    CPU_CONSTT_BR_EN    => CPU_CONSTT_BR_EN     -- constant-time branches
+    CPU_CONSTT_BR_EN    => CPU_CONSTT_BR_EN,    -- constant-time branches
+    CPU_BTFNT_EN        => CPU_BTFNT_EN
   )
   port map (
     -- global control --
@@ -314,6 +407,13 @@ begin
     rstn_i        => rstn_i,      -- global reset, low-active, async
     ctrl_o        => ctrl,        -- main control bus
     -- misc --
+    early_alu_i   => early_alu,
+    tomasulo_en_i => bool_to_ulogic_f(CPU_TOMASULO_EN),
+    ooo_drained_i => ooo_drained, serial_only_o => serial_only,
+    ooo_commit_i => ooo_commit, ooo_trap_i => ooo_trap,
+    ooo_early_alu_i => ooo_early_alu,
+    ooo_pc_i => ooo_head.pc, ooo_tval_i => ooo_result.tval,
+    serial_pc_i => serial_pc, serial_ready_o => serial_ready, redirect_pc_o => redirect_pc,
     frontend_i    => frontend,    -- front-end status and data
     hwtrig_i      => hwtrig,      -- hardware trigger
     fenced_i      => fenced_i,    -- fence operation completed
@@ -328,17 +428,18 @@ begin
     csr_rdata_o   => csr_rdata,   -- CSR read data
     xcsr_rdata_i  => xcsr_res,    -- external CSR read data
     -- interrupts --
-    irq_dbg_i     => dbi_i,       -- debug mode (halt) request
+    irq_dbg_i     => dbi_i,        -- debug mode (halt) request
     irq_machine_i => irq_machine, -- RISC-V interrupts
-    irq_fast_i    => firq_i,      -- fast interrupts
+    irq_fast_i    => irq_fast,
     -- load/store unit interface --
     lsu_wait_i    => lsu_wait,    -- wait for data bus
     lsu_mar_i     => lsu_mar,     -- memory address register
-    lsu_err_i     => lsu_err      -- alignment/access errors
+    lsu_err_i     => serial_lsu_err
   );
 
   -- RISC-V machine interrupts --
   irq_machine <= mei_i & mti_i & msi_i;
+  irq_fast <= firq_i;
 
   -- control-external CSR read-back --
   xcsr_res <= xcsr_tm or xcsr_cnt or xcsr_alu or xcsr_pmp;
@@ -415,6 +516,7 @@ begin
   -- Register File --------------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
   -- [NOTE] Use component instantiation here to allow easy replacement by external (Verilog) IP.
+  architectural_rf: if not CPU_TOMASULO_EN generate
   cpu_regfile_inst: neorv32_cpu_regfile -- component declaration in package file
   generic map (
     AWIDTH  => rf_awidth_c,     -- address width
@@ -431,18 +533,19 @@ begin
     rd_addr_i  => ctrl.rf_rd,
     rd_data_i  => rf_wdata,
     -- read port 1 (rs1) --
-    rs1_addr_i => ctrl.rf_rs1,
+    rs1_addr_i => rf_read1,
     rs1_data_o => rs1,
     -- read port 2 (rs2) --
-    rs2_addr_i => ctrl.rf_rs2,
+    rs2_addr_i => rf_read2,
     rs2_data_o => rs2,
     -- read port 3 (rs3) --
     rs3_addr_i => ctrl.rf_rs3,
     rs3_data_o => rs3
   );
+  end generate;
 
   -- all buses are zero unless there is an according operation --
-  rf_wdata <= alu_res or lsu_rdata or csr_rdata or ctrl.pc_ret;
+  rf_wdata <= early_result when (early_alu = '1') else alu_res or lsu_rdata or csr_rdata or ctrl.pc_ret;
 
 
   -- Arithmetic/Logic Unit (ALU) and ALU Co-Processors --------------------------------------
@@ -471,6 +574,7 @@ begin
     -- Tuning Options --
     FAST_MUL_EN      => CPU_FAST_MUL_EN,   -- use DSPs for M extension's multiplier
     FAST_MUL_REGS    => CPU_FAST_MUL_REGS, -- number of fast multiplier register stages
+    SHIFT4_EN => CPU_SHIFT4_EN,
     FAST_SHIFT_EN    => CPU_FAST_SHIFT_EN  -- use barrel shifter for shift operations
   )
   port map (
@@ -504,9 +608,9 @@ begin
     -- global control --
     clk_i       => clk_i,      -- global clock, rising edge
     rstn_i      => rstn_i,     -- global reset, low-active, async
-    ctrl_i      => ctrl,       -- main control bus
+    ctrl_i      => lsu_ctrl,   -- selected LSU owner
     -- memory data access interface --
-    addr_i      => alu_add,    -- access address
+    addr_i      => lsu_addr,   -- access address
     wdata_i     => rs2,        -- write data
     rdata_o     => lsu_rdata,  -- read data
     mar_o       => lsu_mar,    -- memory address register
@@ -575,6 +679,9 @@ begin
       mem_ben_i   => dbus_req.ben,  -- memory byte-enable
       mem_addr_i  => dbus_req.addr, -- memory address
       mem_wdata_i => dbus_req.data, -- memory write data
+      ooo_commit_i => ooo_commit, ooo_trap_i => ooo_trap,
+      ooo_pc_i => ooo_head.pc, ooo_ir_i => ooo_head.ir,
+      ooo_value_i => ooo_result.value, ooo_addr_i => ooo_result.tval,
       -- trace port --
       trace_o     => trace          -- execution trace port
     );

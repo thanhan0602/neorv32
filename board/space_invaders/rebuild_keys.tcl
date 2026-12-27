@@ -1,0 +1,4 @@
+open_project build_ebaz_uart/ebaz_neorv32.xpr
+reset_run impl_1
+close_project
+source board/space_invaders/build_uart.tcl

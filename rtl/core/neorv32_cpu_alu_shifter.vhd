@@ -20,7 +20,8 @@ use neorv32.neorv32_package.all;
 
 entity neorv32_cpu_alu_shifter is
   generic (
-    FAST_SHIFT_EN : boolean -- implement fast but large barrel shifter
+    FAST_SHIFT_EN : boolean; -- implement fast but large barrel shifter
+    SHIFT4_EN : boolean := false -- four-bit steps in the serial shifter
   );
   port (
     -- global control --
@@ -63,6 +64,10 @@ begin
   -- -------------------------------------------------------------------------------------------
   serial_shifter:
   if not FAST_SHIFT_EN generate
+    signal step4, fill : std_ulogic;
+  begin
+    step4 <= or_reduce_f(cnt(4 downto 2)) when SHIFT4_EN else '0';
+    fill  <= sreg(31) and ctrl_i.ir_funct12(10);
 
     -- iteration control --
     serial_ctrl: process(rstn_i, clk_i)
@@ -88,18 +93,28 @@ begin
           cnt  <= shamt_i;
           sreg <= rs1_i;
         elsif (busy = '1') and (or_reduce_f(cnt) = '1') then -- operation in progress
-          cnt <= std_ulogic_vector(unsigned(cnt) - 1);
-          if (ctrl_i.ir_funct3(2) = '0') then -- shift left logical
-            sreg <= sreg(30 downto 0) & '0';
-          else -- shift right (arithmetical)
-            sreg <= (sreg(31) and ctrl_i.ir_funct12(10)) & sreg(31 downto 1);
+          if (step4 = '1') then
+            cnt <= std_ulogic_vector(unsigned(cnt(4 downto 2)) - 1) & cnt(1 downto 0);
+            if (ctrl_i.ir_funct3(2) = '0') then
+              sreg <= sreg(27 downto 0) & "0000";
+            else
+              sreg <= replicate_f(fill, 4) & sreg(31 downto 4);
+            end if;
+          else
+            cnt <= std_ulogic_vector(unsigned(cnt) - 1);
+            if (ctrl_i.ir_funct3(2) = '0') then
+              sreg <= sreg(30 downto 0) & '0';
+            else
+              sreg <= fill & sreg(31 downto 1);
+            end if;
           end if;
         end if;
       end if;
     end process;
 
     -- shift control --
-    done    <= not or_reduce_f(cnt(cnt'left downto 1));
+    -- Announce completion one clock ahead of the gated result.
+    done    <= '1' when (cnt(4 downto 1) = "0000") or (SHIFT4_EN and (cnt = "00100")) else '0';
     valid_o <= busy and done;
     res_o   <= sreg when (oe = '1') else (others => '0');
 

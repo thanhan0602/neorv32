@@ -82,7 +82,11 @@ entity neorv32_core_complex is
     CACHE_BURSTS_EN     : boolean                        := true;        -- i-cache/d-cache: enable issuing of burst transfer for cache update
     CACHE_UC_BASE       : std_ulogic_vector(3 downto 0)  := x"F";        -- base address of uncached address space (256MB page)
     -- Misc --
-    REGSTAGE_EN         : boolean                        := false        -- enable bus interface register stage
+    REGSTAGE_EN         : boolean                        := false; -- enable bus interface register stage
+    CPU_SHIFT4_EN : boolean := false; -- four-bit steps in the serial shifter
+    CPU_BTFNT_EN  : boolean := false; -- static prediction for direct conditional branches
+    CPU_OOO_EN      : boolean := false; -- experimental LW/ALU issue window
+    CPU_TOMASULO_EN : boolean := false  -- experimental Tomasulo backend
   );
   port (
     -- global control --
@@ -175,6 +179,10 @@ begin
     CPU_CONSTT_BR_EN    => CPU_CONSTT_BR_EN,
     CPU_FAST_MUL_EN     => CPU_FAST_MUL_EN,
     CPU_FAST_MUL_REGS   => CPU_FAST_MUL_REGS,
+    CPU_SHIFT4_EN => CPU_SHIFT4_EN,
+    CPU_BTFNT_EN  => CPU_BTFNT_EN,
+    CPU_OOO_EN    => CPU_OOO_EN,
+    CPU_TOMASULO_EN => CPU_TOMASULO_EN,
     CPU_FAST_SHIFT_EN   => CPU_FAST_SHIFT_EN,
     CPU_RF_ARCH_SEL     => CPU_RF_ARCH_SEL,
     PMP_NUM_REGIONS     => PMP_NUM_REGIONS,

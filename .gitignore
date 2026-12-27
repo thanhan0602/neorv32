@@ -14,6 +14,14 @@ build/
 *.cf
 *.dSYM
 
+# Local Vivado builds and EBAZ4205 measurement outputs
+/.Xil/
+/build_ebaz_*/
+/board/output/
+/board/alu_bench/results/
+/board/**/*.bit
+/board/space_invaders/uart_*.rpt
+
 # keep default VHDL memory images
 !rtl/core/*_image.vhd
 

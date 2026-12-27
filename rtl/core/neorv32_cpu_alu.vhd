@@ -39,7 +39,8 @@ entity neorv32_cpu_alu is
     -- Tuning Options --
     FAST_MUL_EN      : boolean;              -- use DSPs for M extension's multiplier
     FAST_MUL_REGS    : natural range 1 to 3; -- number of fast multiplier register stages
-    FAST_SHIFT_EN    : boolean               -- use barrel shifter for shift operations
+    FAST_SHIFT_EN    : boolean; -- use barrel shifter for shift operations
+    SHIFT4_EN : boolean := false -- four-bit steps in the serial shifter
   );
   port (
     -- global control --
@@ -154,6 +155,7 @@ begin
   -- -------------------------------------------------------------------------------------------
   cpu_alu_shifter_inst: entity neorv32.neorv32_cpu_alu_shifter
   generic map (
+    SHIFT4_EN => SHIFT4_EN,
     FAST_SHIFT_EN => FAST_SHIFT_EN -- use barrel shifter for shift operations
   )
   port map (

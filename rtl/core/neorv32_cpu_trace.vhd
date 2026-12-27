@@ -28,6 +28,8 @@ entity neorv32_cpu_trace is
     mem_ben_i   : in  std_ulogic_vector(3 downto 0);  -- memory byte-enable
     mem_addr_i  : in  std_ulogic_vector(31 downto 0); -- memory address
     mem_wdata_i : in  std_ulogic_vector(31 downto 0); -- memory write data
+    ooo_commit_i, ooo_trap_i : in std_ulogic := '0';
+    ooo_pc_i, ooo_ir_i, ooo_value_i, ooo_addr_i : in std_ulogic_vector(31 downto 0) := (others => '0');
     -- trace port --
     trace_o     : out trace_port_t -- execution trace port
   );
@@ -45,6 +47,7 @@ architecture neorv32_cpu_trace_rtl of neorv32_cpu_trace is
   signal arbiter : arbiter_t;  -- FSM
   signal done    : std_ulogic; -- execution of current instruction completed
   signal valid   : std_ulogic; -- commit trace data
+  signal ooo_event : std_ulogic;
 
   -- trace packet buffer --
   signal trace_buf : trace_port_t;
@@ -64,11 +67,11 @@ begin
       -- sampling control: start trace cycle when in EXECUTE state --
       arbiter.state <= (arbiter.state or ctrl_i.cpu_exec) and (not done);
       -- trap-entry detector: buffer trap entry until trace commit --
-      arbiter.entry <= (arbiter.entry or ctrl_i.cpu_trap) and (not valid);
+      arbiter.entry <= (arbiter.entry or ctrl_i.cpu_trap) and (not (valid or ooo_event));
       -- delta detector: buffer delta trigger until we are back in EXECUTE stage --
       arbiter.delta <= (arbiter.delta or ctrl_i.cnt_event(cnt_event_delta_c)) and (not ctrl_i.cpu_exec);
       -- instruction counter --
-      if (valid = '1') then
+      if (valid = '1') or (ooo_event = '1') then
         arbiter.order <= std_ulogic_vector(unsigned(arbiter.order) + 1);
       end if;
     end if;
@@ -77,6 +80,7 @@ begin
   -- commit trace state when back in DISPATCH stage (or when entering sleep mode) --
   done  <= '1' when (ctrl_i.if_ready = '1') or (ctrl_i.cnt_event(cnt_event_cy_c) = '0') else '0';
   valid <= arbiter.state and done;
+  ooo_event <= ooo_commit_i or ooo_trap_i;
 
   -- Assemble Trace Packet ------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
@@ -154,6 +158,36 @@ begin
       trace_buf.mem_addr  <= mem_addr_i;
       trace_buf.mem_rdata <= rd_wdata_i;
       trace_buf.mem_wdata <= mem_wdata_i;
+
+      if ooo_event = '1' then
+        assert valid = '0' report "serial and Tomasulo trace events collided" severity failure;
+        trace_buf <= trace_port_terminate_c;
+        trace_buf.valid <= '1';
+        trace_buf.order <= x"00000000" & arbiter.order;
+        trace_buf.trap <= ooo_trap_i;
+        trace_buf.intr <= arbiter.entry;
+        trace_buf.ixl <= "01";
+        trace_buf.mode <= ctrl_i.cpu_priv & ctrl_i.cpu_priv;
+        trace_buf.cmd32 <= ooo_ir_i;
+        trace_buf.insn <= ooo_ir_i;
+        trace_buf.pc_rdata <= ooo_pc_i;
+        trace_buf.pc_wdata <= std_ulogic_vector(unsigned(ooo_pc_i) + 4);
+        trace_buf.rs1_addr <= ooo_ir_i(19 downto 15);
+        if ooo_ir_i(6 downto 0) = opcode_alu_c then
+          trace_buf.rs2_addr <= ooo_ir_i(24 downto 20);
+        end if;
+        if ooo_commit_i = '1' and ooo_ir_i(11 downto 7) /= "00000" then
+          trace_buf.rd_addr <= ooo_ir_i(11 downto 7);
+          trace_buf.rd_wdata <= ooo_value_i;
+        end if;
+        if ooo_ir_i(6 downto 0) = opcode_load_c then
+          trace_buf.mem_addr <= ooo_addr_i;
+          if ooo_commit_i = '1' then
+            trace_buf.mem_rmask <= "1111";
+            trace_buf.mem_rdata <= ooo_value_i;
+          end if;
+        end if;
+      end if;
 
     end if;
   end process;

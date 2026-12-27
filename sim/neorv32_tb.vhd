@@ -85,7 +85,9 @@ entity neorv32_tb is
     EXT_MEM_B_BASE    : std_ulogic_vector(31 downto 0) := x"80000000"; -- base address, has to be word-aligned
     EXT_MEM_B_SIZE    : natural                        := 64;          -- memory size in bytes, min 4
     EXT_MEM_B_LATE    : natural range 1 to 4096        := 40;          -- access latency cycles
-    EXT_MEM_B_FILE    : string                         := ""           -- memory initialization file (plain HEX), no initialization if empty
+    EXT_MEM_B_FILE    : string                         := ""; -- memory initialization file (plain HEX), no initialization if empty
+    CPU_SHIFT4_EN : boolean := false; -- four-bit steps in the serial shifter
+    CPU_BTFNT_EN  : boolean := false -- static prediction for direct conditional branches
   );
 end entity;
 
@@ -298,6 +300,8 @@ begin
     CPU_CONSTT_BR_EN    => CPU_CONSTT_BR_EN,
     CPU_FAST_MUL_EN     => CPU_FAST_MUL_EN,
     CPU_FAST_MUL_REGS   => CPU_FAST_MUL_REGS,
+    CPU_SHIFT4_EN => CPU_SHIFT4_EN,
+    CPU_BTFNT_EN  => CPU_BTFNT_EN,
     CPU_FAST_SHIFT_EN   => CPU_FAST_SHIFT_EN,
     CPU_RF_ARCH_SEL     => CPU_RF_ARCH_SEL,
     -- Physical Memory Protection (PMP) --

@@ -31,6 +31,7 @@ entity neorv32_debug_dtm is
     jtag_tdi_i : in  std_ulogic; -- serial data input
     jtag_tdo_o : out std_ulogic; -- serial data output
     jtag_tms_i : in  std_ulogic; -- mode select
+    jtag_trst_i : in std_ulogic := '0'; -- optional active-high transport reset, not a hart reset
     -- debug module interface (DMI) --
     dmi_req_o  : out dmi_req_t;  -- request
     dmi_rsp_i  : in  dmi_rsp_t   -- response
@@ -50,9 +51,13 @@ architecture neorv32_debug_dtm_rtl of neorv32_debug_dtm is
   constant size_bypass_c : natural := 1;
 
   -- JTAG synchronizer --
-  signal tck_ff : std_ulogic_vector(2 downto 0);
+  signal tck_ff : std_ulogic_vector(3 downto 0);
   signal tdi_ff, tms_ff : std_ulogic_vector(1 downto 0);
   signal tck_rise, tck_fall, tdi, tms : std_ulogic;
+  signal tap_reset_req, tap_rstn : std_ulogic;
+  signal tap_reset_release : std_ulogic_vector(1 downto 0);
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of tap_reset_release : signal is "TRUE";
 
   -- JTAG tap --
   type state_t is (LOGIC_RESET, DR_SCAN, DR_CAPTURE, DR_SHIFT, DR_EXIT1, DR_PAUSE, DR_EXIT2, DR_UPDATE,
@@ -67,20 +72,40 @@ architecture neorv32_debug_dtm_rtl of neorv32_debug_dtm is
 
 begin
 
+  -- Reset the transport directly rather than steering an unknown TAP state
+  -- through DR_UPDATE, which could submit an incomplete DMI request.
+  tap_reset_req <= (not rstn_i) or jtag_trst_i;
+  tap_reset_sync: process(clk_i, tap_reset_req)
+  begin
+    if tap_reset_req = '1' then
+      tap_reset_release <= (others => '0');
+    elsif rising_edge(clk_i) then
+      tap_reset_release <= tap_reset_release(0) & '1';
+    end if;
+  end process;
+  tap_rstn <= tap_reset_release(1);
+
   -- JTAG Input Synchronizer ----------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
-  tap_synchronizer: process(clk_i)
+  tap_synchronizer: process(clk_i, tap_rstn)
   begin
-    if rising_edge(clk_i) then
-      tck_ff <= tck_ff(1 downto 0) & jtag_tck_i;
+    if tap_rstn = '0' then
+      tck_ff <= (others => '0');
+      tdi_ff <= (others => '0');
+      tms_ff <= (others => '0');
+    elsif rising_edge(clk_i) then
+      tck_ff <= tck_ff(2 downto 0) & jtag_tck_i;
       tdi_ff <= tdi_ff(0) & jtag_tdi_i;
       tms_ff <= tms_ff(0) & jtag_tms_i;
     end if;
   end process;
 
   -- JTAG clock edges --
-  tck_rise <= '1' when (tck_ff(2 downto 1) = "01") else '0';
-  tck_fall <= '1' when (tck_ff(2 downto 1) = "10") else '0';
+  -- Defer edge processing by one system-clock cycle so the synchronized
+  -- data can settle even when the tunnel launches TDI on the TCK edge.
+  -- This also delays TDO; check the return timing at the intended TCK rate.
+  tck_rise <= '1' when (tck_ff(3 downto 2) = "01") else '0';
+  tck_fall <= '1' when (tck_ff(3 downto 2) = "10") else '0';
 
   -- JTAG inputs --
   tms <= tms_ff(1);
@@ -88,9 +113,9 @@ begin
 
   -- JTAG Tap Control FSM -------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
-  tap_control: process(rstn_i, clk_i)
+  tap_control: process(tap_rstn, clk_i)
   begin
-    if (rstn_i = '0') then
+    if (tap_rstn = '0') then
       state  <= LOGIC_RESET;
       update <= '0';
     elsif rising_edge(clk_i) then
@@ -124,9 +149,9 @@ begin
 
   -- Tap Register Access --------------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
-  reg_access: process(rstn_i, clk_i)
+  reg_access: process(tap_rstn, clk_i)
   begin
-    if (rstn_i = '0') then
+    if (tap_rstn = '0') then
       ireg       <= (others => '0');
       dreg       <= (others => '0');
       jtag_tdo_o <= '0';
@@ -170,9 +195,9 @@ begin
 
   -- Debug Module Interface -----------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
-  dmi_controller: process(rstn_i, clk_i)
+  dmi_controller: process(tap_rstn, clk_i)
   begin
-    if (rstn_i = '0') then
+    if (tap_rstn = '0') then
       err  <= '0';
       busy <= '0';
       dmi  <= dmi_req_terminate_c;

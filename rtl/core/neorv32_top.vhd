@@ -155,7 +155,11 @@ entity neorv32_top is
     IO_SLINK_TX_FIFO    : natural range 1 to 32768       := 1;             -- TX FIFO depth, has to be a power of two
     -- Execution Trace Buffer (TRACEBUF) --
     IO_TRACEBUF_EN      : boolean                        := false;         -- implement instruction trace buffer
-    IO_TRACEBUF_DEPTH   : natural range 1 to 32768       := 1              -- trace buffer depth, has to be a power of two
+    IO_TRACEBUF_DEPTH   : natural range 1 to 32768       := 1; -- trace buffer depth, has to be a power of two
+    CPU_SHIFT4_EN : boolean := false; -- four-bit steps in the serial shifter
+    CPU_BTFNT_EN  : boolean := false; -- static prediction for direct conditional branches
+    CPU_OOO_EN      : boolean := false; -- experimental LW/ALU issue window
+    CPU_TOMASULO_EN : boolean := false  -- experimental Tomasulo backend
   );
   port (
     -- Global control --
@@ -177,6 +181,7 @@ entity neorv32_top is
     jtag_tdi_i     : in  std_ulogic := 'L';                                  -- serial data input
     jtag_tdo_o     : out std_ulogic;                                         -- serial data output
     jtag_tms_i     : in  std_ulogic := 'L';                                  -- mode select
+    jtag_trst_i    : in  std_ulogic := '0';                                  -- active-high reset of the internal DTM only
     -- Serial memory controller interface (available if SMC_EN = true) --
     smc_ioen_o     : out std_ulogic;                                         -- SMC pin enable, can be used for IO multiplexing
     smc_sck_o      : out std_ulogic;                                         -- clock
@@ -546,6 +551,10 @@ begin
       CPU_CONSTT_BR_EN    => CPU_CONSTT_BR_EN,
       CPU_FAST_MUL_EN     => CPU_FAST_MUL_EN,
       CPU_FAST_MUL_REGS   => CPU_FAST_MUL_REGS,
+      CPU_SHIFT4_EN => CPU_SHIFT4_EN,
+      CPU_BTFNT_EN  => CPU_BTFNT_EN,
+      CPU_OOO_EN    => CPU_OOO_EN,
+      CPU_TOMASULO_EN => CPU_TOMASULO_EN,
       CPU_FAST_SHIFT_EN   => CPU_FAST_SHIFT_EN,
       CPU_RF_ARCH_SEL     => CPU_RF_ARCH_SEL,
       PMP_NUM_REGIONS     => PMP_NUM_REGIONS,
@@ -1583,6 +1592,7 @@ begin
         jtag_tdi_i => jtag_tdi_i,
         jtag_tdo_o => jtag_tdo_o,
         jtag_tms_i => jtag_tms_i,
+        jtag_trst_i => jtag_trst_i,
         dmi_req_o  => dmi_req,
         dmi_rsp_i  => dmi_rsp
       );

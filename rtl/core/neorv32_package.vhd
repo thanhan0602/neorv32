@@ -692,9 +692,11 @@ package neorv32_package is
     -- instruction fetch --
     if_reset     : std_ulogic;                     -- restart instruction fetch
     if_ready     : std_ulogic;                     -- ready for next instruction
+    if_predict   : std_ulogic;                     -- fetch from a predicted branch target
     -- program counter --
     pc_cur       : std_ulogic_vector(31 downto 0); -- address of current instruction
     pc_nxt       : std_ulogic_vector(31 downto 0); -- address of next instruction
+    pc_pred      : std_ulogic_vector(31 downto 0); -- predicted target address
     pc_ret       : std_ulogic_vector(31 downto 0); -- return address
     -- register file --
     rf_wb_en     : std_ulogic; -- write back enable
@@ -730,7 +732,7 @@ package neorv32_package is
     csr_addr     : std_ulogic_vector(11 downto 0); -- address
     csr_wdata    : std_ulogic_vector(31 downto 0); -- write data
     -- counter events --
-    cnt_event    : std_ulogic_vector(10 downto 0); -- counter increment events
+    cnt_event    : std_ulogic_vector(11 downto 0); -- counter increment events
     -- instruction word --
     ir_funct3    : std_ulogic_vector(2 downto 0);  -- funct3 bit field
     ir_funct12   : std_ulogic_vector(11 downto 0); -- funct12 bit field
@@ -748,8 +750,10 @@ package neorv32_package is
   constant ctrl_bus_terminate_c : ctrl_bus_t := (
     if_reset     => '0',
     if_ready     => '0',
+    if_predict   => '0',
     pc_cur       => (others => '0'),
     pc_nxt       => (others => '0'),
+    pc_pred      => (others => '0'),
     pc_ret       => (others => '0'),
     rf_wb_en     => '0',
     rf_rs1       => (others => '0'),
@@ -909,7 +913,8 @@ package neorv32_package is
   constant cnt_event_store_c    : natural :=  8; -- store operation
   constant cnt_event_icmiss_c   : natural :=  9; -- i-cache miss
   constant cnt_event_dcmiss_c   : natural := 10; -- d-cache miss
-  constant cnt_event_width_c    : natural := 11; -- length of this list in bits
+  constant cnt_event_ooo_early_c : natural := 11; -- younger ALU completes before head LW response
+  constant cnt_event_width_c    : natural := 12; -- length of this list in bits
 
 -- **********************************************************************************************************
 -- Helper Functions
@@ -1069,7 +1074,11 @@ package neorv32_package is
     IO_SLINK_TX_FIFO    : natural range 1 to 32768       := 1;
     -- Execution Trace Buffer (TRACEBUF) --
     IO_TRACEBUF_EN      : boolean                        := false;
-    IO_TRACEBUF_DEPTH   : natural range 1 to 32768       := 1
+    IO_TRACEBUF_DEPTH   : natural range 1 to 32768       := 1;
+    CPU_SHIFT4_EN : boolean := false; -- four-bit steps in the serial shifter
+    CPU_BTFNT_EN  : boolean := false; -- static prediction for direct conditional branches
+    CPU_OOO_EN      : boolean := false; -- experimental LW/ALU issue window
+    CPU_TOMASULO_EN : boolean := false  -- experimental Tomasulo backend
   );
   port (
     -- Global control --
@@ -1091,6 +1100,7 @@ package neorv32_package is
     jtag_tdi_i     : in  std_ulogic := 'L';
     jtag_tdo_o     : out std_ulogic;
     jtag_tms_i     : in  std_ulogic := 'L';
+    jtag_trst_i    : in  std_ulogic := '0';
     -- Serial memory controller interface (available if SMC_EN = true) --
     smc_ioen_o     : out std_ulogic;
     smc_sck_o      : out std_ulogic;

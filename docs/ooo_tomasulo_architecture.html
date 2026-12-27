@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEORV32 | Kiến trúc OoO Tomasulo</title>
+<style>
+:root{color-scheme:dark;--bg:#101827;--panel:#192438;--line:#3a4c68;--text:#f0f5ff;--muted:#c1cee0;--mint:#8df0c9;--blue:#abc9ff;--amber:#ffe1a3;--rose:#ffb4c5}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:1rem/1.6 system-ui,sans-serif}main{max-width:70rem;margin:auto;padding:2rem clamp(1rem,4vw,3rem) 3rem}header{padding:clamp(1rem,4vw,3rem) 0 2rem;border-bottom:1px solid var(--line)}h1,h2,h3,p{margin:0 0 .75rem}h1{font-size:clamp(2rem,6vw,4rem);line-height:1.05;letter-spacing:-.035em;max-width:18ch}h2{font-size:clamp(1.4rem,3vw,2rem)}.eyebrow{color:var(--mint);font-weight:750;letter-spacing:.07em}.lead{max-width:64ch;color:var(--muted);font-size:1.15rem}nav,.cards,.lanes{display:flex;gap:.75rem;flex-wrap:wrap}a{color:var(--blue);text-underline-offset:.2em}section{margin-top:2rem}.card,.lane,fieldset,.result{border:1px solid var(--line);border-radius:1rem;padding:1rem;background:var(--panel)}.card{flex:1 1 10rem}.card strong{display:block;color:var(--mint);font-size:1.6rem}.lane{flex:1 1 15rem}.lane h3{color:var(--blue)}.muted,small{color:var(--muted)}code{font-family:ui-monospace,monospace;overflow-wrap:anywhere}.flow{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin:1rem 0}.node{border:1px solid var(--line);padding:.55rem .75rem;border-radius:.6rem;background:var(--panel);font-weight:700}.arrow{color:var(--mint);font-size:1.3rem}fieldset{min-width:0;margin:0}legend{padding:0 .4rem;font-weight:700}fieldset label{display:inline-flex;align-items:center;margin:.2rem .45rem .2rem 0;padding:.4rem .65rem;border:1px solid var(--line);border-radius:.55rem;cursor:pointer}fieldset input:checked+label{border-color:var(--mint);background:#214138;color:var(--mint)}fieldset>.phase-radio{position:absolute;opacity:0}fieldset>.phase-radio:focus-visible+label{outline:3px solid var(--blue);outline-offset:3px}.phase{display:none;margin-top:.8rem}#wait:checked~.phases #waiting,#ack:checked~.phases #success,#fault:checked~.phases #failure{display:block}.table-wrap{overflow-x:auto;margin:.75rem 0}table{width:100%;border-collapse:collapse;text-align:left}caption{text-align:left;font-weight:700;padding:.25rem 0}td,th{padding:.55rem;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--blue)}.good{color:var(--mint)}.hold{color:var(--amber)}.bad{color:var(--rose)}.result{margin:.65rem 0}footer{margin-top:2rem;padding-top:1rem;border-top:1px solid var(--line)}@media print{:root{color-scheme:light;--bg:white;--panel:white;--line:#a5afbd;--text:#10213b;--muted:#37445a;--mint:#00634d;--blue:#164f99;--amber:#774900;--rose:#9e2445}.phase{display:block!important}fieldset>label{display:none}}
+</style>
+<style>
+.ooo-controls{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:1rem 0}.ooo-controls button,.ooo-controls select{font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:.55rem;padding:.35rem .65rem}.ooo-controls button:not(:disabled){cursor:pointer}.ooo-controls button:disabled{opacity:.55}.ooo-controls :focus-visible{outline:3px solid var(--blue);outline-offset:2px}.ooo-status{border-left:3px solid var(--blue);padding:.55rem .8rem;background:var(--bg)}.ooo-table td:last-child{min-width:9rem}.ooo-new td{animation:ooo-pulse .6s ease-out}@keyframes ooo-pulse{from{background:#314d73}to{background:transparent}}@media(prefers-reduced-motion:reduce){.ooo-new td{animation:none}}@media print{#ooo-animation{display:none!important}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="eyebrow">NEORV32 · KIẾN TRÚC HIỆN TẠI</p>
+<h1>Chạy vượt thứ tự, commit đúng thứ tự</h1>
+<p class="lead">Khi <code>LW</code> chờ bus, ALU trẻ không cần đợi nếu toán hạng đã sẵn sàng. ROB giữ kết quả chưa commit tách khỏi trạng thái kiến trúc.</p>
+<nav aria-label="Mục lục"><a href="#flow">Luồng lệnh</a><a href="#example">Ví dụ tương tác</a><a href="#recovery">Trap, IRQ và debug</a><a href="#evidence">Kiểm chứng</a><a href="ooo_tomasulo_architecture.md">Tài liệu kỹ thuật</a></nav>
+</header>
+<section aria-label="Thông số chính" class="cards">
+<div class="card"><strong>8 ô</strong>ROB vòng</div><div class="card"><strong>4 ô</strong>Reservation station</div><div class="card"><strong>40 × 32 bit</strong>PRF vật lý</div><div class="card"><strong>1 lệnh</strong>Tối đa mỗi chu kỳ cho từng bước nhận, issue và commit</div>
+</section>
+<section id="flow">
+<h2>01 · Một lệnh đi qua đâu?</h2>
+<p>Bật <code>CPU_TOMASULO_EN</code>, tắt <code>CPU_OOO_EN</code>. Backend xử lý <code>LW</code> và các phép ALU RV32I hợp lệ thuộc <code>OP</code>/<code>OP-IMM</code>.</p>
+<figure class="result" aria-labelledby="pipeline-caption">
+<figcaption id="pipeline-caption"><strong>Pipeline Tomasulo: đường thực thi và đường commit</strong></figcaption>
+<div class="flow" aria-label="Các tầng nhận lệnh và đọc toán hạng"><span class="node">1 · Fetch + PC</span><span class="arrow" aria-hidden="true">→</span><span class="node">2 · Decode + rename</span><span class="arrow" aria-hidden="true">→</span><span class="node">3 · RS chọn lệnh</span><span class="arrow" aria-hidden="true">→</span><span class="node">4 · Đọc PRF đồng bộ</span></div>
+<div class="lanes">
+<article class="lane"><h3>5a · ALU</h3><p>Lệnh <code>OP</code>/<code>OP-IMM</code> đủ toán hạng có thể thực thi khi <code>LW</code> cũ hơn đang chờ bus.</p></article>
+<article class="lane"><h3>5b · LSU</h3><p><code>LW</code> chỉ issue từ đầu ROB khi LSU rảnh. Phản hồi hoặc lỗi được đệm nếu ALU đang dùng CDB.</p></article>
+</div>
+<div class="flow" aria-label="Từ kết quả thực thi tới commit"><span class="node">6 · CDB phát kết quả</span><span class="arrow" aria-hidden="true">→</span><span class="node">ROB đánh dấu xong hoặc lỗi</span><span class="arrow" aria-hidden="true">→</span><span class="node">7 · Commit hoặc trap tại head</span></div>
+<p><strong>Đường song song:</strong> Decode + rename cấp ô cho ROB cùng lúc với RS. CDB ghi kết quả hợp lệ vào PRF và đánh thức RS theo tag; cả hai việc có thể xảy ra trước commit.</p>
+<p><strong>Đường tuần tự:</strong> Store, branch, jump, CSR, fence và lệnh debug/step đợi ROB rỗng rồi qua FSM, dùng chung PRF qua RRAT và dùng chung LSU.</p>
+<p class="muted">Đây là các tầng logic, không phải lịch một chu kỳ cho mỗi ô. Xem ví dụ bên dưới để phân biệt hoàn thành sớm với commit.</p>
+</figure>
+<div class="lanes">
+<article class="lane"><h3>Nhận và cấp ô</h3><p>Rename chỉ nhận khi ROB, RS và tag đích cần thiết đều sẵn sàng. ROB và RS được cấp đồng thời. RAT giữ ánh xạ mới nhất; RRAT giữ ánh xạ đã commit.</p></article>
+<article class="lane"><h3>Thực thi và đánh thức</h3><p>RS chọn lệnh sẵn sàng già nhất. <code>LW</code> chỉ đi LSU khi nằm ở head. CDB đánh thức theo tag, ghi PRF khi thành công và báo trạng thái cho ROB. Load có đệm khi ALU đang dùng CDB.</p></article>
+<article class="lane"><h3>Commit hoặc bàn giao</h3><p>Chỉ head hoàn thành không lỗi mới commit, cập nhật RRAT và trả tag cũ. Store, branch, CSR và fence đợi ROB rỗng rồi chạy bằng FSM tuần tự, vẫn dùng chung PRF qua RRAT.</p></article>
+</div>
+</section>
+<section id="example">
+<h2>02 · Theo dõi một lần load</h2>
+<div class="result" id="ooo-animation" hidden>
+<h3>Hoạt ảnh: hoàn thành trước, commit sau</h3>
+<p class="muted">Mỗi bước là một sự kiện minh họa, không phải một chu kỳ RTL. Đọc cột CDB và cột ROB riêng để thấy kết quả có thể xuất hiện trước khi được commit.</p>
+<div class="ooo-controls">
+<label for="ooo-outcome">Phản hồi bus</label><select id="ooo-outcome"><option value="ack">Load thành công</option><option value="fault">Bus báo lỗi</option></select>
+<button type="button" id="ooo-play">Phát</button><button type="button" id="ooo-prev">Bước trước</button><button type="button" id="ooo-next">Bước sau</button><button type="button" id="ooo-reset">Về đầu</button>
+</div>
+<p class="ooo-status" id="ooo-status" aria-live="polite" aria-atomic="true"></p>
+<div class="table-wrap"><table class="ooo-table"><caption>Trạng thái của bốn lệnh</caption><thead><tr><th scope="col">PC · Lệnh</th><th scope="col">Thực thi / CDB</th><th scope="col">ROB / commit</th></tr></thead><tbody id="ooo-rows"></tbody></table></div>
+</div>
+<p class="muted">Chọn trạng thái để xem kết quả thay đổi. Đây là minh họa theo sự kiện, không phải waveform theo chu kỳ.</p>
+<fieldset>
+<legend>Kịch bản bus</legend>
+<input class="phase-radio" type="radio" name="phase" id="wait" checked><label for="wait">Đang chờ ACK</label>
+<input class="phase-radio" type="radio" name="phase" id="ack"><label for="ack">Load thành công</label>
+<input class="phase-radio" type="radio" name="phase" id="fault"><label for="fault">Bus báo lỗi</label>
+<div class="phases">
+<div class="phase" id="waiting"><div class="table-wrap"><table><caption>Trước ACK: completion không phải commit</caption><thead><tr><th scope="col">PC</th><th scope="col">Lệnh</th><th scope="col">Trạng thái</th></tr></thead><tbody><tr><td><code>0x100</code></td><td><code>lw t0, 0(a0)</code></td><td class="hold">Giữ ROB head, chờ bus</td></tr><tr><td><code>0x104</code></td><td><code>add t1, t0, a1</code></td><td class="hold">Chờ tag của t0</td></tr><tr><td><code>0x108</code></td><td><code>add t2, a2, a3</code></td><td class="good">CDB phát 19, chưa commit</td></tr><tr><td><code>0x10C</code></td><td><code>addi t3, t2, 1</code></td><td class="good">Nhận đánh thức, CDB phát 20, chưa commit</td></tr></tbody></table></div></div>
+<div class="phase result" id="success"><h3 class="good">Load nhận 37, lệnh phụ thuộc tính 42</h3><p>ROB commit theo thứ tự: <code>0x100 → 0x104 → 0x108 → 0x10C</code>. Hai giá trị 19 và 20 đã có từ trước ACK nhưng phải chờ tới lượt commit.</p></div>
+<div class="phase result" id="failure"><h3 class="bad">Trap chính xác tại 0x100</h3><p><code>mepc=0x100</code>, <code>mcause=5</code>, <code>mtval=1024</code> trong bài lỗi bus. ROB và RS loại lệnh chưa commit; RAT quay lại ánh xạ RRAT. Các giá trị 19 và 20 không được công nhận.</p></div>
+</div>
+</fieldset>
+</section>
+<section id="recovery">
+<h2>03 · Khi luồng bình thường bị gián đoạn</h2>
+<div class="lanes"><article class="lane"><h3>Lỗi đồng bộ</h3><p>Lỗi <code>LW</code> tại head gây trap và flush, không retire lệnh lỗi. Load lệch địa chỉ không phát yêu cầu đọc bus.</p></article><article class="lane"><h3>IRQ hoặc halt</h3><p>Ngừng nhận lệnh mới và đợi ROB, tầng đọc PRF, LSU rỗng. <code>mepc</code> hoặc <code>dpc</code> trỏ tới lệnh đầu tiên chưa nhận.</p></article><article class="lane"><h3>Single-step</h3><p>Chạy tuần tự qua FSM khi debug hoặc step. DPC sau một bước là bằng chứng về debug, không phải bằng chứng về OoO.</p></article></div>
+<p class="muted">Phạm vi hiện tại: chưa có LSQ hay dự đoán nhánh cho Tomasulo. C, E, M và trigger phần cứng Sdtrig không nằm trong cấu hình Tomasulo đang kiểm thử.</p>
+</section>
+<section id="evidence">
+<h2>04 · Đã kiểm chứng gì?</h2>
+<div class="lanes"><article class="lane"><h3>Mô phỏng GHDL</h3><p>54 lượt MVP cho 27 cặp trace RET/STORE khớp với in-order; 36 lượt hồi quy cửa sổ cũ cho 18 cặp trace RET khớp. Probe CDB kiểm tra trực tiếp việc hoàn thành sớm.</p></article><article class="lane"><h3>Space Invaders trên EBAZ</h3><p>HPM ghi nhận <strong>254</strong> và <strong>260</strong> completion sớm ở hai khoảng chơi, trước và sau debug. Bản đo xếp các phép tính vị trí sau <code>LW</code> GPIO và loại trừ phần in báo cáo UART. Đây không phải số đo tăng tốc.</p></article><article class="lane"><h3>Debug trên cùng bitstream</h3><p>XSDB/JTAG ở 250 kHz xác nhận <code>0xA14 → 0xA18</code> sau đúng một lệnh. Game phản hồi lại trên COM10 sau resume.</p></article></div>
+<div class="table-wrap"><table><caption>EBAZ XC7Z010 ở 50 MHz · toàn thiết kế sau route</caption><thead><tr><th scope="col">Tài nguyên</th><th scope="col">Đã dùng / tổng</th><th scope="col">Còn lại</th></tr></thead><tbody><tr><th scope="row">LUT</th><td>6.612 / 17.600</td><td>10.988</td></tr><tr><th scope="row">Thanh ghi slice</th><td>3.750 / 35.200</td><td>31.450</td></tr><tr><th scope="row">Ô BRAM</th><td>14 / 60</td><td>46</td></tr><tr><th scope="row">DSP</th><td>0 / 80</td><td>80</td></tr></tbody></table></div>
+<p>WNS <strong>+2,331 ns</strong>; WHS <strong>+0,037 ns</strong>. Số liệu là của toàn bản Space Invaders, không phải chi phí riêng của OoO.</p>
+</section>
+<footer><p><a href="ooo_tomasulo_architecture.md#6-nguồn-đối-chiếu-trong-repo">Nguồn RTL, test và tên log</a> · <a href="ooo_tomasulo_rob_roadmap.md">Roadmap</a> · <a href="ooo.md">Kiến trúc cửa sổ hai ô cũ</a></p><small>Trang HTML mở offline. Hoạt ảnh dùng JavaScript nhúng, không tải tài nguyên mạng. Nếu tắt JavaScript, bạn vẫn có thể xem ví dụ tĩnh.</small></footer>
+</main>
+<script>
+(() => {
+	'use strict';
+	const byId = id => document.getElementById(id);
+	const panel = byId('ooo-animation'), outcome = byId('ooo-outcome');
+	const play = byId('ooo-play'), prev = byId('ooo-prev'), next = byId('ooo-next');
+	const code = ['0x100 · lw t0, 0(a0)', '0x104 · add t1, t0, a1', '0x108 · add t2, a2, a3', '0x10C · addi t3, t2, 1'];
+	const common = [
+		['LW ở đầu ROB chờ bus. ADD tại 0x104 chờ dữ liệu từ LW, nhưng ADD tại 0x108 đã đủ toán hạng.', [], []],
+		['ADD tại 0x108 phát 19 lên CDB trước ACK. Kết quả đánh thức ADDI tại 0x10C. Chưa lệnh nào commit.', [[2, 'CDB: 19'], [3, 'Đã đủ toán hạng']], []],
+		['ADDI tại 0x10C phát 20 lên CDB. LW vẫn chờ bus, nên cả 19 và 20 đều chưa được commit.', [[3, 'CDB: 20']], []]
+	];
+	const endings = {
+		ack: [
+			['Bus trả 37. Kết quả LW đi qua CDB và đánh thức ADD tại 0x104.', [[0, 'CDB: 37'], [1, 'Đã đủ toán hạng']], []],
+			['LW commit đầu tiên. ADD phụ thuộc phát kết quả 42.', [[1, 'CDB: 42']], [[0, 'Commit #1']]],
+			['ADD tại 0x104 commit thứ hai. Kết quả 19 và 20 đã có từ trước nhưng vẫn phải đợi đến lượt.', [], [[1, 'Commit #2']]],
+			['ADD tại 0x108 commit thứ ba, với kết quả 19.', [], [[2, 'Commit #3']]],
+			['ADDI tại 0x10C commit cuối cùng, với kết quả 20. Thứ tự commit giữ nguyên dù thứ tự hoàn thành đã thay đổi.', [], [[3, 'Commit #4']]]
+		],
+		fault: [
+			['Bus báo lỗi tại LW ở 0x100. Khi lỗi được ghi nhận ở đầu ROB, lõi vào trap và hủy toàn bộ lệnh trẻ chưa commit. Kết quả 19 và 20 không cập nhật trạng thái kiến trúc.', [[0, 'Lỗi truy cập'], [1, 'Không có kết quả']], [[0, 'Trap, không commit'], [1, 'Hủy'], [2, 'Hủy'], [3, 'Hủy']]]
+		]
+	};
+	const rows = code.map(instruction => {
+		const row = byId('ooo-rows').insertRow();
+		const label = document.createElement('code');
+		label.textContent = instruction;
+		row.insertCell().append(label);
+		return {row, execute:row.insertCell(), commit:row.insertCell()};
+	});
+	let step = 0, timer = null;
+	const frames = () => [...common, ...endings[outcome.value]];
+	function render() {
+		const timeline = frames();
+		const execution = ['Chờ phản hồi bus', 'Chờ tag của t0', 'Đủ toán hạng', 'Chờ tag của t2'];
+		const retirement = ['Đầu ROB, chưa commit', 'Chưa commit', 'Chưa commit', 'Chưa commit'];
+		for (const [, results, commits] of timeline.slice(0, step + 1)) {
+			for (const [i, text] of results) execution[i] = text;
+			for (const [i, text] of commits) retirement[i] = text;
+		}
+		const [description, results, commits] = timeline[step];
+		const changed = new Set([...results, ...commits].map(([i]) => i));
+		rows.forEach(({row, execute, commit}, i) => {
+			row.classList.remove('ooo-new');
+			execute.textContent = execution[i];
+			commit.textContent = retirement[i];
+			commit.className = retirement[i].startsWith('Commit #') ? 'good' : retirement[i] === 'Hủy' || retirement[i].startsWith('Trap') ? 'bad' : 'hold';
+		});
+		if (changed.size) requestAnimationFrame(() => {
+			if (timeline[step] === frames()[step]) for (const i of changed) rows[i].row.classList.add('ooo-new');
+		});
+		byId('ooo-status').textContent = `Bước ${step + 1}/${timeline.length} · ${description}`;
+		prev.disabled = step === 0;
+		next.disabled = step === timeline.length - 1;
+		play.textContent = timer !== null ? 'Tạm dừng' : next.disabled ? 'Phát lại' : 'Phát';
+	}
+	function stop() { if (timer !== null) clearInterval(timer); timer = null; }
+	function move(to) { stop(); step = to; render(); }
+	prev.addEventListener('click', () => move(step - 1));
+	next.addEventListener('click', () => move(step + 1));
+	byId('ooo-reset').addEventListener('click', () => move(0));
+	outcome.addEventListener('change', () => move(0));
+	play.addEventListener('click', () => {
+		if (timer !== null) { stop(); render(); return; }
+		if (step === frames().length - 1) step = 0;
+		timer = setInterval(() => {
+			step += 1;
+			if (step === frames().length - 1) stop();
+			render();
+		}, 1700);
+		render();
+	});
+	render();
+	panel.hidden = false;
+})();
+</script>
+</body>
+</html>

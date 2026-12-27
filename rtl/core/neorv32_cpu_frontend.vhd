@@ -53,12 +53,15 @@ architecture neorv32_cpu_frontend_rtl of neorv32_cpu_frontend is
   type fetch_t is record
     state : state_t;
     reset : std_ulogic; -- buffered restart request (after branch)
+    predicted : std_ulogic; -- pending restart uses the predicted target
     addr  : std_ulogic_vector(31 downto 0); -- fetch address
   end record;
   signal fetch : fetch_t; -- FSM
 
   -- reset instruction fetch after branch --
   signal restart : std_ulogic;
+  signal predicted_restart : std_ulogic;
+  signal restart_addr : std_ulogic_vector(31 downto 0);
 
   -- instruction prefetch buffer (FIFO) interface --
   type ipb_data_t is array (1 downto 0) of std_ulogic_vector(16 downto 0); -- bus_error & 16-bit instruction
@@ -85,23 +88,36 @@ begin
     if (rstn_i = '0') then
       fetch.state <= S_RESTART;
       fetch.reset <= '1'; -- reset IPB and issue engine
+      fetch.predicted <= '0';
       fetch.addr  <= (others => '0');
     elsif rising_edge(clk_i) then
+      if (ctrl_i.if_reset = '1') then
+        fetch.predicted <= '0'; -- a resolved target overrides speculation
+      elsif (ctrl_i.if_predict = '1') then
+        fetch.predicted <= '1';
+      end if;
       case fetch.state is
 
         when S_RESTART => -- set new start address
         -- ------------------------------------------------------------
-          fetch.reset <= '0'; -- restart done
-          fetch.addr  <= ctrl_i.pc_nxt; -- initialize from PC
-          fetch.state <= S_REQUEST;
+          if (ctrl_i.if_reset = '0') then
+            fetch.reset <= '0'; -- restart done
+            fetch.predicted <= '0';
+            fetch.addr  <= restart_addr;
+            fetch.state <= S_REQUEST;
+          end if;
 
         when S_REQUEST => -- request next 32-bit-aligned instruction word
         -- ------------------------------------------------------------
           fetch.reset <= restart; -- buffer restart request
-          if (ipb_free = "11") then -- free IPB space?
+          if (predicted_restart = '1') then
+            fetch.reset <= '0';
+            fetch.predicted <= '0';
+            fetch.addr <= restart_addr;
+          elsif (restart = '1') then
+            fetch.state <= S_RESTART; -- resolved PC is available on the next edge
+          elsif (ipb_free = "11") then
             fetch.state <= S_PENDING;
-          elsif (restart = '1') then -- restart request due to branch
-            fetch.state <= S_RESTART;
           end if;
 
         when S_PENDING => -- wait for bus response and write instruction data to prefetch buffer
@@ -109,7 +125,12 @@ begin
           fetch.reset <= restart; -- buffer restart request
           if (ibus_rsp_i.ack = '1') then -- wait for bus response
             fetch.addr <= std_ulogic_vector(unsigned(fetch.addr(31 downto 2)) + 1) & "00"; -- next (re-)aligned word
-            if (restart = '1') then -- restart request due to branch
+            if (predicted_restart = '1') then -- the old response was drained
+              fetch.reset <= '0';
+              fetch.predicted <= '0';
+              fetch.addr <= restart_addr;
+              fetch.state <= S_REQUEST;
+            elsif (restart = '1') then -- restart request due to branch
               fetch.state <= S_RESTART;
             else -- request next linear instruction word
               fetch.state <= S_REQUEST;
@@ -121,7 +142,9 @@ begin
   end process;
 
   -- reset instruction fetch after branch --
-  restart <= fetch.reset or ctrl_i.if_reset;
+  restart <= fetch.reset or ctrl_i.if_reset or ctrl_i.if_predict;
+  predicted_restart <= (fetch.predicted or ctrl_i.if_predict) and (not ctrl_i.if_reset);
+  restart_addr <= ctrl_i.pc_pred when (predicted_restart = '1') else ctrl_i.pc_nxt;
 
   -- PMP interface --
   pmp_addr_o <= fetch.addr(31 downto 2) & "00"; -- word aligned
@@ -130,7 +153,7 @@ begin
   -- instruction bus request --
   ibus_req_o.meta  <= hid_c & ctrl_i.cpu_debug & ctrl_i.cpu_priv & '1';
   ibus_req_o.addr  <= fetch.addr(31 downto 2) & "00"; -- word aligned
-  ibus_req_o.stb   <= '1' when (fetch.state = S_REQUEST) and (ipb_free = "11") else '0';
+  ibus_req_o.stb   <= '1' when (fetch.state = S_REQUEST) and (ipb_free = "11") and (restart = '0') else '0';
   ibus_req_o.data  <= (others => '0'); -- read-only
   ibus_req_o.ben   <= (others => '1'); -- always full-word access
   ibus_req_o.rw    <= '0'; -- read-only
@@ -144,8 +167,8 @@ begin
   ipb_wdata(1) <= (ibus_rsp_i.err or pmp_err_i) & ibus_rsp_i.data(31 downto 16);
 
   -- IPB write enable --
-  ipb_we(0) <= '1' when (fetch.state = S_PENDING) and (ibus_rsp_i.ack = '1') and ((fetch.addr(1) = '0') or (not RISCV_C)) else '0';
-  ipb_we(1) <= '1' when (fetch.state = S_PENDING) and (ibus_rsp_i.ack = '1') else '0';
+  ipb_we(1) <= '1' when (fetch.state = S_PENDING) and (ibus_rsp_i.ack = '1') and (restart = '0') else '0';
+  ipb_we(0) <= ipb_we(1) when ((fetch.addr(1) = '0') or (not RISCV_C)) else '0';
 
   -- Instruction Prefetch Buffer ------------------------------------------------------------
   -- -------------------------------------------------------------------------------------------
@@ -203,8 +226,8 @@ begin
     issue_fsm_sync: process(clk_i)
     begin
       if rising_edge(clk_i) then
-        if (fetch.reset = '1') then
-          align_q <= ctrl_i.pc_nxt(1); -- restart at unaligned address?
+        if (restart = '1') then
+          align_q <= restart_addr(1); -- the new stream can start at either half-word
         elsif (ipb_re /= "00") then
           align_q <= (align_q and (not align_clr)) or align_set; -- alignment "RS flip-flop"
         end if;

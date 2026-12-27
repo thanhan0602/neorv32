@@ -16,6 +16,13 @@ $NEORV32_HOME/rtl/core/neorv32_cpu_alu.vhd
 $NEORV32_HOME/rtl/core/neorv32_cpu_lsu.vhd
 $NEORV32_HOME/rtl/core/neorv32_cpu_pmp.vhd
 $NEORV32_HOME/rtl/core/neorv32_cpu_trace.vhd
+$NEORV32_HOME/rtl/core/neorv32_cpu_ooo.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_types_pkg.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_rob.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_rename.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_prf.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_rs.vhd
+$NEORV32_HOME/rtl/core/neorv32_ooo_backend.vhd
 $NEORV32_HOME/rtl/core/neorv32_cpu.vhd
 $NEORV32_HOME/rtl/core/neorv32_cache.vhd
 $NEORV32_HOME/rtl/core/neorv32_bus.vhd
